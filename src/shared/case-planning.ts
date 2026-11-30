@@ -2,9 +2,9 @@
 // metadata a route snapshot carries (`request_features`). Shared by the GitHub
 // runtime (runtime/src/cases.ts, mirrored by runtime/MIRROR.txt) and the hosted
 // eval approval (src/hosted-evals), so both executors plan a case set the same way.
-// Moved unchanged from runtime/src/cases.ts.
 
 import type { RunnerRouteContract } from "./runner-protocol";
+import { DECISION_LOWERABLE_FEATURE, lowerDecisionSchema } from "./decision-schema";
 import { isJsonObject, isJsonString, type JsonObject, type JsonValue } from "./json-parse-contracts";
 
 /** A declared case as planning reads it: its endpoint, protocol headers and request body. */
@@ -216,6 +216,11 @@ export function planningRequirements(cases: readonly PlannedCase[]): RunnerRoute
   }
   if (families.size === 0) {
     return { required_parameters: [], api_families: [], features: [], input_kinds: [], output_kinds: [], protocol_headers: [] };
+  }
+  // CAT-006: only a nonempty set of lowerable Chat cases earns the planning feature.
+  if (families.size === 1 && families.has("openai_chat_completions") &&
+      cases.every(({ body }) => !("reason" in lowerDecisionSchema("openai_chat_completions", body)))) {
+    features.add(DECISION_LOWERABLE_FEATURE);
   }
   return {
     required_parameters: [...required].sort(),
