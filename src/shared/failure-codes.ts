@@ -150,10 +150,10 @@ export const NO_MODEL_CALL_FAILED_STEP = "no_model_call";
 export const NO_MODEL_ANSWER_FAILED_STEP = "no_model_answer";
 
 /**
- * EVAL-011 / EVAL-012: the arrival-ledger code of a send of a mapped executable model request that
- * has not been answered yet (`eval_call_arrival_refusals`, one row per send).
+ * EVAL-011: the failed step of a work item whose lease expired after Tier closed its run, with work
+ * deadline left: the runner stopped without committing a result or a failure. Server-written only.
  */
-export const ARRIVAL_SEND_PENDING = "send_pending";
+export const RUNNER_EXITED_WITHOUT_RESULT = "runner_exited_without_result";
 
 /**
  * EVAL-011: the failed step of a dispatch that the owning account's billing refused. Only the

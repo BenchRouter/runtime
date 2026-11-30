@@ -177,8 +177,9 @@ export type RunnerReplaySemanticsFeature = (typeof RUNNER_REPLAY_SEMANTICS_FEATU
  * second executable item only to a session that advertised it. The runtime leaves it out when the
  * eval job declares `services`.
  */
-export const RUNNER_FEATURE_CAPABILITIES = ["case_subset", "case_repeats", "pnpm_install", "package_runner_launch", "executable_queue", "tier_eval_sends", ...RUNNER_REPLAY_SEMANTICS_FEATURES] as const;
+export const RUNNER_FEATURE_CAPABILITIES = ["case_subset", "case_repeats", "pnpm_install", "package_runner_launch", "executable_queue", "tier_eval_sends", "decision_lowerable_planning", ...RUNNER_REPLAY_SEMANTICS_FEATURES] as const;
 export type RunnerFeatureCapability = (typeof RUNNER_FEATURE_CAPABILITIES)[number];
+export const GITHUB_RUNNER_SNAPSHOT_SOURCES: readonly string[] = ["push", "pull_request", "workflow_dispatch"];
 
 /**
  * CAT-006: the planning requirements an executable route reports at its snapshot. An executable
@@ -1184,7 +1185,7 @@ export interface RunnerTrustKey {
 }
 
 /**
- * `.benchrouter/trust.json`, committed by the kit. §7.3 decision 7: the kit always
+ * `.benchrouter/trust.json`, vendored by BenchRouter/eval-action and the CLI (SETUP-001). §7.3 decision 7: it always
  * writes a current and a next key; rotation promotes `next` with no refresh.
  * §7.3 decision 4: `pins` is empty by default; a non-empty list restricts which
  * digests may run, and never exempts a revoked one (§6.2 R4).
