@@ -26,6 +26,8 @@ export interface HttpRequest {
   honorRetryHeader?: boolean;
   /** Attempts in total (default 6). */
   maxAttempts?: number;
+  /** A refusal that means "wait": it retries until the deadline and does not use an attempt. */
+  waitWhen?: (reply: HttpReply) => boolean;
   /** Checked before every attempt, retries included; false stops with `aborted`. */
   beforeAttempt?: () => Promise<boolean>;
   signal?: AbortSignal;
@@ -50,6 +52,15 @@ const MAX_ATTEMPTS = 6;
 const BASE_BACKOFF_MS = 500;
 const MAX_BACKOFF_MS = 30_000;
 const RETRY_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504, 529]);
+
+function backoffMs(retry: number): number {
+  return Math.min(MAX_BACKOFF_MS, jittered(BASE_BACKOFF_MS * 2 ** retry));
+}
+
+/** A backoff never sleeps past the call's absolute deadline; the next check then ends the call. */
+function untilDeadline(ms: number, deadlineAt: number): number {
+  return Math.max(0, Math.min(ms, deadlineAt - Date.now()));
+}
 
 /** Per-target not-before times, shared by every concurrent call of the runtime. */
 export class TargetHolds {
@@ -90,7 +101,11 @@ export async function send(request: HttpRequest, holds: TargetHolds): Promise<Ht
   let lastReply: HttpReply | null = null;
   let lastError = "no attempt";
   const maxAttempts = request.maxAttempts ?? MAX_ATTEMPTS;
-  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+  let attempts = 0;
+  // "Wait" refusals back off like any retry but do not use the attempt budget.
+  let waits = 0;
+  while (attempts < maxAttempts) {
+    const retry = attempts + waits;
     const hold = holds.waitMs(request.target);
     if (Date.now() + hold >= request.deadlineAt) {
       throw new TransportError("held", `${request.target} is held by Retry-After past the call deadline (${lastError})`, lastReply ?? holds.cause(request.target));
@@ -114,18 +129,22 @@ export async function send(request: HttpRequest, holds: TargetHolds): Promise<Ht
     } catch (error) {
       if (request.signal?.aborted) throw new TransportError("aborted", "call aborted", lastReply);
       lastError = errorMessage(error instanceof Error ? error : String(error));
-      await sleep(Math.min(MAX_BACKOFF_MS, jittered(BASE_BACKOFF_MS * 2 ** attempt)), request.signal);
+      attempts += 1;
+      await sleep(untilDeadline(backoffMs(retry), request.deadlineAt), request.signal);
       continue;
     }
     lastReply = reply;
+    const waiting = request.waitWhen?.(reply) ?? false;
     const hint = request.honorRetryHeader ? reply.headers.get("x-should-retry") : null;
-    const retryable = hint === null ? RETRY_STATUSES.has(reply.status) || (request.retryWhen?.(reply) ?? false) : hint === "true";
-    if (!retryable || attempt === maxAttempts - 1) return reply;
+    const retryable = waiting || (hint === null ? RETRY_STATUSES.has(reply.status) || (request.retryWhen?.(reply) ?? false) : hint === "true");
+    if (waiting) waits += 1;
+    else attempts += 1;
+    if (!retryable || attempts >= maxAttempts) return reply;
     lastError = `HTTP ${reply.status}`;
     const after = retryAfterMs(reply);
     // Retry-After is a floor: the jitter only adds, so concurrent waiters spread out after it.
     if (after !== null) holds.holdUntil(request.target, Date.now() + after + Math.random() * Math.min(1000 + after * 0.2, 5000), reply);
-    else await sleep(Math.min(MAX_BACKOFF_MS, jittered(BASE_BACKOFF_MS * 2 ** attempt)), request.signal);
+    else await sleep(untilDeadline(backoffMs(retry), request.deadlineAt), request.signal);
   }
   if (lastReply) return lastReply;
   throw new TransportError(Date.now() >= request.deadlineAt ? "deadline" : "unreachable", `${request.url} is unreachable (${lastError})`, null);

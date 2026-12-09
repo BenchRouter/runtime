@@ -1,4 +1,6 @@
-// CAT-006 / SERVE-008: planning and serving use the same bounded Chat-to-SystemOne contract.
+// CAT-006 / SERVE-008: planning and serving use the same bounded Chat-to-decision contract. Two wires
+// carry it: OpenRouter SystemOne (Jev, Clef) and Google's Decisions API (gemini-decision-1). Both take
+// the same questions and answer shapes; they differ in how the conversation and usage are written.
 import {
   isJsonFiniteNumber, isJsonObject, isJsonString, type JsonObject, type JsonValue
 } from "./json-parse-contracts";
@@ -122,19 +124,40 @@ function answerValue(question: DecisionQuestion, answer: JsonObject): string | b
   return index === null ? null : Number(question.criteria[index]);
 }
 
-function renderChatResponse(response: JsonObject, model: string, questions: Record<string, DecisionQuestion>): JsonObject | null {
+/** `systemone`: OpenRouter's `/systemone`. `gemini`: Google's Decisions API. */
+export type DecisionWire = "systemone" | "gemini";
+
+/** SERVE-012 / BILL-001: Google's Decisions token counts. Google bills no output, so an absent
+ * `total_output_tokens` is 0; a present but invalid one is null. Null when input is unusable. */
+export function geminiDecisionTokens(usage: JsonValue | undefined): { promptTokens: number; completionTokens: number | null } | null {
+  if (usage === undefined || !isJsonObject(usage)) return null;
+  const count = (value: JsonValue | undefined): number | null =>
+    isJsonFiniteNumber(value) && Number.isSafeInteger(value) && value >= 0 ? value : null;
+  const promptTokens = count(usage.total_input_tokens);
+  if (promptTokens === null) return null;
+  return { promptTokens, completionTokens: usage.total_output_tokens === undefined ? 0 : count(usage.total_output_tokens) };
+}
+
+function renderChatResponse(response: JsonObject, model: string, questions: Record<string, DecisionQuestion>,
+  wire: DecisionWire): JsonObject | null {
   const answers = response.answers;
   const usage = response.usage;
-  if (!isJsonObject(answers) || !isJsonObject(usage)) return null;
-  const { input_tokens: prompt, output_tokens: completion, cost } = usage;
-  // BILL-001: a decision answer requires an authoritative provider price before delivery.
-  if (!isJsonFiniteNumber(cost) || cost < 0) return null;
+  // Google blocks an unsafe input as a whole: no question is answered, and `answers` may be absent.
+  const feedback = response.prompt_feedback;
+  let refused = wire === "gemini" && isJsonObject(feedback) && isJsonString(feedback.block_reason);
+  if ((!refused && !isJsonObject(answers)) || !isJsonObject(usage)) return null;
+  // BILL-001: SystemOne answers need an authoritative provider price before delivery. Google reports
+  // tokens only; its target's frozen contract prices them at settlement.
+  const google = wire === "gemini" ? geminiDecisionTokens(usage) : null;
+  const prompt = google ? google.promptTokens : usage.input_tokens;
+  const completion = google ? google.completionTokens : usage.output_tokens;
+  const cost = wire === "gemini" ? null : usage.cost;
+  if (wire === "systemone" && (!isJsonFiniteNumber(cost) || cost < 0)) return null;
   if (!isJsonFiniteNumber(prompt) || !Number.isSafeInteger(prompt) || prompt < 0 ||
     !isJsonFiniteNumber(completion) || !Number.isSafeInteger(completion) || completion < 0 ||
     !Number.isSafeInteger(prompt + completion)) return null;
   const values: [string, JsonValue][] = [];
-  let refused = false;
-  for (const [key, question] of Object.entries(questions)) {
+  if (!refused && isJsonObject(answers)) for (const [key, question] of Object.entries(questions)) {
     const answer = answers[key];
     if (!Object.hasOwn(answers, key) || !isJsonObject(answer)) return null;
     if (answer.type === "refusal") {
@@ -147,7 +170,8 @@ function renderChatResponse(response: JsonObject, model: string, questions: Reco
   }
   const message: JsonObject = refused ? { role: "assistant", content: null, refusal: "The model declined to answer this request." }
     : { role: "assistant", content: JSON.stringify(Object.fromEntries(values)) };
-  const counts: JsonObject = { prompt_tokens: prompt, completion_tokens: completion, total_tokens: prompt + completion, cost };
+  const counts: JsonObject = { prompt_tokens: prompt, completion_tokens: completion, total_tokens: prompt + completion };
+  if (cost !== null && cost !== undefined) counts.cost = cost;
   const envelope: JsonObject = {
     id: isJsonString(response.id) ? response.id : "dec_0", object: "chat.completion", model,
     created: Math.floor(Date.now() / 1_000),
@@ -160,9 +184,17 @@ function renderChatResponse(response: JsonObject, model: string, questions: Reco
 
 export type LoweredDecisionSchema = {
   state: JsonObject[];
+  /** Google's Decisions `input`: one user message as itself, a conversation as labelled turns. */
+  input: string;
   questions: Record<string, DecisionQuestion>;
-  render(response: JsonObject, canonicalModel: string): JsonObject | null;
+  render(response: JsonObject, canonicalModel: string, wire?: DecisionWire): JsonObject | null;
 };
+
+function textInput(state: JsonObject[]): string {
+  const only = state.length === 1 ? state[0] : undefined;
+  if (only?.role === "user" && isJsonString(only.content)) return only.content;
+  return state.map(message => `${String(message.role)}: ${String(message.content)}`).join("\n\n");
+}
 
 export function lowerDecisionSchema(family: string, body: JsonObject): LoweredDecisionSchema | { reason: string } {
   if (family !== "openai_chat_completions") return { reason: "unsupported_family" };
@@ -198,5 +230,6 @@ export function lowerDecisionSchema(family: string, body: JsonObject): LoweredDe
   if (new TextEncoder().encode(JSON.stringify({ state, questions })).length > DECISION_MAX_PAYLOAD_UTF8_BYTES) {
     return { reason: "decision_payload_too_large" };
   }
-  return { state, questions, render: (response, canonicalModel) => renderChatResponse(response, canonicalModel, questions) };
+  return { state, input: textInput(state), questions,
+    render: (response, canonicalModel, wire = "systemone") => renderChatResponse(response, canonicalModel, questions, wire) };
 }

@@ -31,6 +31,22 @@ export const TIME_BOUND_MULTIPLIER = 5;
  */
 export const TIME_BOUND_RUN_OVERHEAD_S = 159;
 
+/**
+ * EVAL-011: the smallest time a chain must have left to be leased; a chain with less stops.
+ * A lease must outlive the claim that grants it: on 2026-12-01 a claim committed 4 s after it
+ * wrote a 2-second lease, the token mint met the expired lease, and every retry of the claim
+ * failed. 15 s covers that commit, the token mint and the answer's trip with about 3x margin,
+ * and still leaves a fast case (a few seconds) its time, so a chain that can finish one is not
+ * cut short. It is below every executable timeout (one minute at least), so it never exceeds
+ * the time an executable item asks for.
+ */
+export const TIME_BOUND_MIN_LEASE_S = 15;
+
+/** EVAL-011: true when `remainingS` of a chain's time cannot hold a lease (`TIME_BOUND_MIN_LEASE_S`). */
+export function timeLeftCannotLease(remainingS: number): boolean {
+  return remainingS < TIME_BOUND_MIN_LEASE_S;
+}
+
 /** EVAL-011: the permanent cause of a chain whose charged time reached its bound. */
 export const EVAL_TIME_BOUND_REACHED = "eval_time_bound_reached";
 

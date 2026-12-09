@@ -42,7 +42,6 @@ export interface ManifestRoute {
   codeRefs: string[];
   /** `call_site.base_url_env`: the env var the customer code reads for its LLM base URL. */
   baseUrlEnv: string | null;
-  bestModel: string;
   mode: RunnerWorkMode;
   executable: ExecutableSpec | null;
   /** RUN-001: `process` (default) shares a job; `job` takes one fresh job per item. Not eval identity. */
@@ -178,7 +177,6 @@ function parseRoute(value: JsonValue, index: number): ManifestRoute {
   const prefix = `routes[${index}]`;
   const entry = objectAt(value, prefix);
   const pack = objectAt(entry.eval_pack, `${prefix}.eval_pack`);
-  const seed = objectAt(entry.seed, `${prefix}.seed`);
   const caseRefs = uniqueList(pack.case_refs, `${prefix}.eval_pack.case_refs`, true);
   // Fail closed (principle 5): an unknown mode never falls back to replay.
   const rawMode = pack.mode === undefined ? "isolated_replay" : requiredString(pack.mode, `${prefix}.eval_pack.mode`);
@@ -207,7 +205,6 @@ function parseRoute(value: JsonValue, index: number): ManifestRoute {
     name: requiredString(entry.name, `${prefix}.name`),
     codeRefs: stringList(entry.code_refs, `${prefix}.code_refs`, false),
     baseUrlEnv: optionalEnvName(objectAt(entry.call_site, `${prefix}.call_site`).base_url_env, `${prefix}.call_site.base_url_env`),
-    bestModel: requiredString(seed.incumbent_model, `${prefix}.seed.incumbent_model`),
     mode: rawMode,
     executable,
     isolation,

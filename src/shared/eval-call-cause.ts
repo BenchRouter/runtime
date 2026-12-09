@@ -33,15 +33,20 @@ add("platform", [
   ...STREAM_LOCAL_CAUSES, ...STREAM_ADAPTER_CAUSES, "responses_identity_unapproved",
   "responses_stream_too_many_open_items",
   "extra_trial_stop_unavailable", "repository_eval_budget_unavailable", "idempotency_in_progress",
-  "stream_execution_context_required", "stream_contract_unavailable", "protocol_adapter_unsupported", "missing_openrouter_key", "missing_db", "idempotency_store_unavailable", "idempotency_record_failed",
+  "stream_execution_context_required", "stream_contract_unavailable", "protocol_adapter_unsupported", "missing_upstream_key", "missing_db", "idempotency_store_unavailable", "idempotency_record_failed",
   "eval_breaker_open", "call_response_expired", "internal_error", "routing_contract_unavailable",
   "upstream_credentials_rejected", "upstream_quota_exceeded", "target_temporarily_unroutable", "no_target",
   "internal", "budget_exhausted", ...RUNNER_SETTLING_CALL_CODES, "refusal_unrecorded", "transport_fetch_failed",
+  // EVAL-010 / EVAL-011: BenchRouter Tier storage, plan, and unrecovered absorption faults are platform-owned and uncounted.
+  // `settlement_recovered` stays out of this class (EVAL-010: unexplained recovery cannot establish availability).
+  "storage_unavailable", "plan_unavailable", "absorbed_unrecovered",
+  // SERVE-007: BenchRouter's own runtime request time limit. Eval calls keep their per-attempt limit.
+  "request_time_limit",
   "401", "402", "403"
 ]);
 add("provider_response", [
   "upstream_response_failed", "upstream_stream_error", "upstream_canceled", "upstream_malformed", "malformed_upstream_response", "malformed_response",
-  "upstream_refused", "upstream_request_rejected", "model_unavailable", "responses_missing_id", "responses_stateful_response",
+  "upstream_refused", "upstream_request_rejected", "model_unavailable", "eval_usage_missing", "responses_missing_id", "responses_stateful_response",
   "responses_background_response", "responses_unsupported_status", "stream_body_missing", "stream_content_type_invalid",
   "stream_closed_before_start", "stream_premature_eof", "stream_readiness_failed", "sse_invalid_utf8", "sse_event_name_nul"
 ]);
@@ -69,6 +74,22 @@ export function isUncountedEvalCallCause(cause: EvalCallCause): boolean {
 
 export function isProviderEvalCallCause(cause: EvalCallCause): boolean {
   return cause !== "platform" && cause !== "unknown";
+}
+
+/**
+ * EVAL-011: display-only fault attribution, separate from EVAL-010's availability
+ * counting class (`classifyEvalCallCause`). `settlement_recovered` stays `"unknown"`
+ * (counted) for EVAL-010 because recovery loses the original cause, while display
+ * attributes it as `"benchrouter_recovered"` without waiving its attempt count.
+ */
+export type EvalCallDisplayFault = "provider" | "benchrouter" | "benchrouter_recovered" | "unknown";
+
+export function evalCallDisplayFault(code: string | null): EvalCallDisplayFault {
+  if (code === "settlement_recovered") return "benchrouter_recovered";
+  const kind = classifyEvalCallCause(code);
+  if (kind === "platform") return "benchrouter";
+  if (isProviderEvalCallCause(kind)) return "provider";
+  return "unknown";
 }
 
 /** The model-time clock requires more evidence than the attempt-count waiver for a

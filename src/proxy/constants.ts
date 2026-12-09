@@ -1,4 +1,23 @@
+/** Per-attempt upstream ceiling for eval and legacy buffered calls. Runtime calls use the request ceiling below. */
 export const UPSTREAM_ABORT_CEILING_MS = 90_000;
+
+// ── SERVE-007 long runtime requests ─────────────────────────────────────────
+
+/** Wall clock for a whole runtime non-stream request from ingress: the same budget as a stream. */
+export const NONSTREAM_RUNTIME_CEILING_MS = 600_000;
+/**
+ * A runtime request with no final answer this long after ingress commits status 200 and its
+ * known headers, then sends keep-alive bytes until the answer. Some caller networks close a
+ * connection that is idle for 60 s.
+ */
+export const EARLY_COMMIT_AFTER_MS = 15_000;
+/**
+ * A stream commits early only after this long. Each target already has 30 s to become ready, so
+ * only a fallback chain can pass 60 s; a normal reasoning stream keeps its real status and headers.
+ */
+export const STREAM_EARLY_COMMIT_AFTER_MS = 45_000;
+/** Interval between keep-alive bytes on an early-committed response. */
+export const KEEPALIVE_INTERVAL_MS = 10_000;
 
 // ── SERVE-009 OpenAI Responses ──────────────────────────────────────────────
 
