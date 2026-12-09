@@ -62,8 +62,7 @@ interface CertReport {
 
 interface FixtureResult {
   label: string;
-  /** "pass" or "fail"; any other declared value, as JSON, for a fixture that fails for it. */
-  expect: string;
+  expect: "pass" | "fail";
   actualPass: boolean;
   ok: boolean;
   judgeInvoked: boolean;
@@ -173,15 +172,44 @@ async function readCalibrationFile(root: string, filePath: string): Promise<Cali
     if (error instanceof Error && isMissingFile(error)) return { archetype: null, fixtures: [] };
     throw error;
   }
-  const parsed = parseJsonText(text, filePath);
-  if (Array.isArray(parsed)) return { archetype: null, fixtures: parsed.filter(isJsonObject) };
-  if (isJsonObject(parsed)) {
-    return {
-      archetype: normalizeArchetype(parsed.archetype) ?? normalizeArchetype(parsed.eval_archetype),
-      fixtures: Array.isArray(parsed.fixtures) ? parsed.fixtures.filter(isJsonObject) : []
-    };
+  const example = '{"fixtures":[{"expect":"pass","output":"billing","scorer_metadata":{"category":"billing"}}]}';
+  let parsed: JsonValue;
+  try {
+    parsed = parseJsonText(text, filePath);
+  } catch (error) {
+    throw new ProtocolError(`${errorMessage(error instanceof Error ? error : String(error))}. Example: ${example}`);
   }
-  throw new ProtocolError(`${filePath} must be a JSON array of fixtures or an object with { fixtures }`);
+  const container = isJsonObject(parsed) ? parsed : null;
+  const archetype = normalizeArchetype(container?.archetype) ?? normalizeArchetype(container?.eval_archetype);
+  if (archetype && container?.fixtures === undefined) return { archetype, fixtures: [] };
+  const entries = Array.isArray(parsed) ? parsed : container?.fixtures;
+  if (!Array.isArray(entries)) {
+    throw new ProtocolError(`${filePath}: fixtures must be an array. Example: ${example}`);
+  }
+
+  const fixtures: JsonObject[] = [];
+  const errors: string[] = [];
+  // RUN-001: validate declared fixtures before selecting the local calibration gate.
+  for (const [index, fixture] of entries.entries()) {
+    const location = `${filePath}: fixtures[${index}]`;
+    if (!isJsonObject(fixture)) {
+      errors.push(`${location} must be an object. Example: {"expect":"pass","output":"billing","scorer_metadata":{}}`);
+      continue;
+    }
+    if (fixture.expect !== "pass" && fixture.expect !== "fail") {
+      errors.push(`${location}.expect must be "pass" or "fail". Example: "expect": "pass"`);
+    }
+    if ((fixture.output ?? fixture.message) == null) {
+      errors.push(`${location}.output is required. Example: "output": "billing"`);
+    }
+    const metadata = fixture.scorer_metadata ?? fixture.metadata;
+    if (metadata === undefined || !isJsonObject(metadata)) {
+      errors.push(`${location}.scorer_metadata must be an object. Example: "scorer_metadata": {"category": "billing"}. Use {} if the scorer needs no metadata.`);
+    }
+    fixtures.push(fixture);
+  }
+  if (errors.length > 0) throw new ProtocolError(errors.join("\n"));
+  return { archetype, fixtures };
 }
 
 /** `.benchrouter/calibration.<slug token>.json`, as the old kit named it. */
@@ -407,26 +435,13 @@ async function runFixtureChecks(control: ControlContext, scorerPath: string, exp
       const label = firstTruthy(fixture.label, fixture.id);
       const labelText = label === undefined ? fallbackLabel : textOf(label);
       const expect = fixture.expect;
-      if (expect !== "pass" && expect !== "fail") {
-        // RUN-001: a fixture with no valid expectation fails; it is never dropped silently.
-        results.push({
-          label: labelText,
-          expect: JSON.stringify(expect ?? null),
-          actualPass: false,
-          ok: false,
-          judgeInvoked: false,
-          reasons: [],
-          error: 'expect must be "pass" or "fail"',
-          placeholder: false
-        });
-        continue;
-      }
-      const storedOutput = storedFixtureValue(fixture.output !== undefined ? fixture.output : fixture.message);
+      if (expect !== "pass" && expect !== "fail") throw new ProtocolError("Fixture expectation was not validated");
+      const storedOutput = storedFixtureValue(fixture.output ?? fixture.message);
       const output = messageContent(storedOutput ?? undefined);
       if (isCalibrationPlaceholder(output)) {
         // RUN-001: an unfilled kit template fixture is not evidence; it fails with how to fill it in.
         const want = expect === "pass" ? "a real answer for this route that the scorer must pass" : "a wrong answer for this route that the scorer must fail";
-        results.push({ label: labelText, expect, actualPass: false, ok: false, judgeInvoked: false, reasons: [], error: `replace its output with ${want}`, placeholder: true });
+        results.push({ label: labelText, expect, actualPass: false, ok: false, judgeInvoked: false, reasons: [], error: `replace its output with ${want}. Example: "output": "billing"`, placeholder: true });
         continue;
       }
       const storedReference = storedFixtureValue(fixture.reference !== undefined ? fixture.reference : fixture.reference_output);
@@ -436,7 +451,7 @@ async function runFixtureChecks(control: ControlContext, scorerPath: string, exp
         message: parseMessage(storedOutput ?? undefined) ?? { role: "assistant", content: output },
         reference_message: parseMessage(storedReference ?? undefined)
       };
-      copyInto(metadata, firstTruthy(fixture.scorer_metadata, fixture.metadata));
+      copyInto(metadata, fixture.scorer_metadata ?? fixture.metadata);
       const reply = firstTruthy(fixture.judge_reply, fixture.judge_response);
       const judgeReply = reply === undefined ? (expect === "pass" ? "PASS: local calibration fixture" : "FAIL: local calibration fixture") : textOf(reply);
       let judgeInvoked = false;
@@ -478,7 +493,7 @@ function printFixtureResults(title: string, results: FixtureResult[], fixturePat
   const placeholders = results.filter((result) => result.placeholder).map((result) => result.label);
   if (placeholders.length > 0) {
     console.log(`${placeholders.length} fixture(s) in ${fixturePath} still hold the kit template's TODO output: ${placeholders.join(", ")}.`);
-    console.log('To fill them in, give each fixture\'s "output" a real answer for this route: one the scorer must pass for expect "pass", and a wrong one it must fail for expect "fail". Add "scorer_metadata" (for example the expected answers your scorer reads) and "request" when your scorer needs them. The format is in .benchrouter/README.md (Commands).');
+    console.log('To fill them in, give each fixture\'s "output" a real answer for this route: one the scorer must pass for expect "pass", and a wrong one it must fail for expect "fail". Set "scorer_metadata" to the expected fields your scorer reads. Use {} if it needs none. Add "request" when it needs the app input. See npx --yes benchrouter@latest calibrate --help.');
   }
 }
 
@@ -496,7 +511,7 @@ function placeholderNote(results: FixtureResult[]): string {
 function fixtureGatePasses(title: string, results: FixtureResult[]): boolean {
   const hasPass = results.some((result) => result.expect === "pass");
   const hasFail = results.some((result) => result.expect === "fail");
-  if (!hasPass || !hasFail) console.log(`${title} requires at least one expected pass and one expected fail fixture.`);
+  if (!hasPass || !hasFail) console.log(`${title} requires at least one expected pass and one expected fail fixture. Set "expect": "pass" on a good output and "expect": "fail" on a wrong output.`);
   return hasPass && hasFail && results.every((result) => result.ok);
 }
 
@@ -513,7 +528,7 @@ async function calibrateWithoutReferences(control: ControlContext, route: Manife
   if (explicitFixtures.length === 0) {
     const missing = skips.size === 1 && skips.has("no_reference") ? "no case has a reference_output" : "no case has a text reference_output";
     console.log(`Result: UNVERIFIED - ${missing}; add pass/fail fixtures in ${fixturePath} or rely on your own scorer verifier.`);
-    console.log("The fixture format is in .benchrouter/README.md (Commands).");
+    console.log("See npx --yes benchrouter@latest calibrate --help for the fixture format.");
     return "unverified";
   }
   console.log(`The fixtures in ${fixturePath} are the gate for this route.`);
@@ -613,7 +628,15 @@ async function calibrateRoute(control: ControlContext, route: ManifestRoute): Pr
   await readFile(path.join(control.controlRoot, replayScorerPath(route)));
   // §6.1: every case_ref, with the same route filter and case identity as CI replay.
   const cases = (await loadReplayCases(control.controlRoot, route)).map((testCase) => testCase.raw);
-  const calibration = await readCalibrationFile(control.controlRoot, calibrationPath(route));
+  let calibration: CalibrationFile;
+  try {
+    calibration = await readCalibrationFile(control.controlRoot, calibrationPath(route));
+  } catch (error) {
+    if (!(error instanceof ProtocolError)) throw error;
+    console.log(error.message);
+    console.log("Result: FAILED - invalid calibration fixture file.");
+    return "failed";
+  }
   const archetype = routeArchetype(route) ?? calibration.archetype ?? archetypeFromCaseMetadata(cases) ?? archetypeFromCases(cases) ?? archetypeFromFixtures(calibration.fixtures);
   if (!archetype) {
     console.log("Archetype: UNCLASSIFIED");

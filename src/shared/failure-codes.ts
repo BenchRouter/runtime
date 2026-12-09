@@ -399,10 +399,36 @@ export interface EvalRunFailureDiagnostic {
    * only, from the run's recorded refusal (`prepareModelRunFailure`).
    */
   model_refusal?: ModelRefusalStop;
+  /**
+   * EVAL-011 / EVAL-012: unit-pure failure accounting recorded at failure commit from Tier
+   * receipts / call ledger and `runner_case_results` before cleanup. Server-written only.
+   */
+  counts?: EvalFailureCounts;
+}
+
+/**
+ * EVAL-011 / EVAL-012: separate case, call, and billing counts for a failed run so per-case
+ * retries and answered calls never conflate. Fields whose value is unknown (for example case
+ * counts on a refusal or no-answer stop of an executable run) are omitted rather than zero.
+ */
+export interface EvalFailureCounts {
+  cases_planned?: number;
+  cases_succeeded?: number;
+  cases_failed?: number;
+  calls_attempted: number;
+  calls_answered: number;
+  calls_failed: number;
+  /**
+   * EVAL-011 / BILL-001: calls that failed to deliver an answer (for example `storage_unavailable`
+   * after the provider answered) yet still settled with a charge. Counted separately from
+   * unanswered `calls_failed`.
+   */
+  calls_paid_failed?: number;
+  billed_usd: number;
 }
 
 /** The BenchRouter codes by which a model's targets refuse a route's request contract. */
-export const MODEL_CONTRACT_REFUSAL_CODES = ["request_contract_unsupported", "control_unsupported"] as const;
+export const MODEL_CONTRACT_REFUSAL_CODES = ["request_contract_unsupported", "control_unsupported", "reasoning_control_conflict"] as const;
 export type ModelContractRefusalCode = (typeof MODEL_CONTRACT_REFUSAL_CODES)[number];
 
 export function isModelContractRefusalCode(code: string | null): code is ModelContractRefusalCode {
@@ -604,7 +630,7 @@ function parseDiagnostic<Value>(value: Value, stored: boolean): ParseFailureDiag
   const allowed = new Set([
     "v", "source", "reason_code", "failed_step", "github_conclusion", "cases",
     "execution",
-    ...(stored ? ["verification", "diagnostic_rejected", "retry", "runtime_reason", "spend_bound", "time_bound", "provider_outage", "availability_only", "platform_failure", "model_refusal"] : [])
+    ...(stored ? ["verification", "diagnostic_rejected", "retry", "runtime_reason", "spend_bound", "time_bound", "provider_outage", "availability_only", "platform_failure", "model_refusal", "counts"] : [])
   ]);
   const unknown = unknownKey(value, allowed);
   if (unknown) return invalid(`Failure diagnostic ${unknown} is not allowed`);
@@ -671,8 +697,50 @@ function parseDiagnostic<Value>(value: Value, stored: boolean): ParseFailureDiag
     if (isRecord(value.model_refusal) && isJsonString(value.model_refusal.cause) && isModelContractRefusalCode(value.model_refusal.cause)) {
       result.model_refusal = { cause: value.model_refusal.cause };
     }
+    const counts = parseFailureCounts(value.counts);
+    if (counts !== null) result.counts = counts;
   }
   return { ok: true, value: result };
+}
+
+function parseOptionalNonNegInt<Value>(value: Value): { ok: true; value: number | undefined } | { ok: false } {
+  if (value === undefined) return { ok: true, value: undefined };
+  if (!isJsonFiniteNumber(value) || !Number.isInteger(value) || value < 0) return { ok: false };
+  return { ok: true, value: Number(value) };
+}
+
+/** EVAL-011 / EVAL-012: stored unit-pure failure counts, or null when absent or unreadable. */
+function parseFailureCounts<Value>(value: Value): EvalFailureCounts | null {
+  if (!isRecord(value) || unknownKey(value, new Set([
+    "cases_planned", "cases_succeeded", "cases_failed",
+    "calls_attempted", "calls_answered", "calls_failed", "calls_paid_failed", "billed_usd"
+  ]))) return null;
+  const casesPlanned = parseOptionalNonNegInt(value.cases_planned);
+  const casesSucceeded = parseOptionalNonNegInt(value.cases_succeeded);
+  const casesFailed = parseOptionalNonNegInt(value.cases_failed);
+  const callsPaidFailed = parseOptionalNonNegInt(value.calls_paid_failed);
+  if (!casesPlanned.ok || !casesSucceeded.ok || !casesFailed.ok || !callsPaidFailed.ok) return null;
+  const requiredInts = [value.calls_attempted, value.calls_answered, value.calls_failed];
+  if (!requiredInts.every((item) => isJsonFiniteNumber(item) && Number.isInteger(item) && item >= 0)) return null;
+  if (!isJsonFiniteNumber(value.billed_usd) || value.billed_usd < 0) return null;
+  const callsAttempted = Number(value.calls_attempted);
+  const callsAnswered = Number(value.calls_answered);
+  const callsFailed = Number(value.calls_failed);
+  if (casesPlanned.value !== undefined && (casesSucceeded.value ?? 0) + (casesFailed.value ?? 0) > casesPlanned.value) {
+    return null;
+  }
+  if (callsAnswered + (callsPaidFailed.value ?? 0) + callsFailed > callsAttempted) return null;
+  const counts: EvalFailureCounts = {
+    calls_attempted: callsAttempted,
+    calls_answered: callsAnswered,
+    calls_failed: callsFailed,
+    billed_usd: Number(value.billed_usd)
+  };
+  if (casesPlanned.value !== undefined) counts.cases_planned = casesPlanned.value;
+  if (casesSucceeded.value !== undefined) counts.cases_succeeded = casesSucceeded.value;
+  if (casesFailed.value !== undefined) counts.cases_failed = casesFailed.value;
+  if (callsPaidFailed.value !== undefined && callsPaidFailed.value > 0) counts.calls_paid_failed = callsPaidFailed.value;
+  return counts;
 }
 
 /** EVAL-011: a stored provider outage, or null when it is absent or unreadable (display detail only). */

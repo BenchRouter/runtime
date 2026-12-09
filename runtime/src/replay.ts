@@ -48,6 +48,8 @@ const PROXY_MAX_ATTEMPTS = 3;
 export const REPLAY_ENDPOINTS: ReadonlySet<string> = new Set(["/v1/chat/completions", "/v1/messages", "/v1/responses"]);
 /** Ledger statuses (§3.3.2) that mean "the same operation is settling; retry the same op later". */
 const SETTLING_CODES = new Set(["call_in_progress", "call_outcome_unknown", "idempotency_in_progress"]);
+/** The tier budget gate's refusal while in-flight holds fill the run cap or the account funds. */
+const EVAL_BUDGET_PENDING = "eval_budget_pending";
 
 /** A fault that ends the whole item, not one case. */
 export class ItemFault extends Error {
@@ -463,6 +465,8 @@ async function proxyCall(env: ItemEnvironment, header: RunnerEvalCallHeader, end
       // §3.3.4: an HTTP retry is a new call start; it needs a live lease too.
       beforeAttempt: env.callsAllowed,
       retryWhen: (candidate) => candidate.status === 409 && SETTLING_CODES.has(errorCodeOf(candidate) ?? ""),
+      // EVAL-011: our own budget gate waits on in-flight holds; the call retries until the case deadline.
+      waitWhen: (candidate) => tier && candidate.status === 429 && httpFailureCause(candidate) === EVAL_BUDGET_PENDING,
       honorRetryHeader: tier,
       signal: env.signal
     }, env.holds);
